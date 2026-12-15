@@ -1,0 +1,1234 @@
+package com.yujian.ai.backgrounddemo.scene3d.gl
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.opengl.GLES30
+import android.opengl.GLSurfaceView
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.util.AttributeSet
+import android.view.PixelCopy
+import androidx.core.graphics.createBitmap
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.yujian.ai.backgrounddemo.scene3d.WaterScene3D
+import com.yujian.ai.backgrounddemo.scene3d.WaterSceneParams
+import com.yujian.ai.backgrounddemo.scene3d.gl.WaterScene3DRenderer.DebugMode
+import com.yujian.ai.backgrounddemo.telemetry.EvidenceCaptureController
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+
+/**
+ * R06-F (F01): explicit 8-state first-frame state machine.
+ * Transitions:
+ *   NONE -> RESOURCES_INITIALIZING -> RESOURCES_READY -> FIRST_FRAME_SUBMITTED
+ *        -> SURFACE_OUTPUT_VERIFYING -> SURFACE_OUTPUT_VERIFIED (or FAILED / RELEASED).
+ * V1 unmounting and TAB03_V2_ACTIVE promotion are ONLY permitted at SURFACE_OUTPUT_VERIFIED.
+ */
+enum class V2FirstFrameState {
+    NONE,
+    RESOURCES_INITIALIZING,
+    RESOURCES_READY,
+    FIRST_FRAME_SUBMITTED,
+    SURFACE_OUTPUT_VERIFYING,
+    SURFACE_OUTPUT_VERIFIED,
+    FAILED,
+    RELEASED,
+}
+
+/**
+ * R06-A (C05): typed lifecycle events. Intermediate init states are NOT failures. Every event
+ * carries host/generation identity so the ViewModel can reject callbacks from destroyed hosts or
+ * stale EGL generations.
+ */
+enum class V2LifecycleEvent {
+    INITIALIZING, RESOURCES_READY, FIRST_FRAME_SUBMITTED, OUTPUT_VERIFIED, FAILED, RELEASED;
+
+    fun defaultFirstFrameState(): V2FirstFrameState = when (this) {
+        INITIALIZING -> V2FirstFrameState.RESOURCES_INITIALIZING
+        RESOURCES_READY -> V2FirstFrameState.RESOURCES_READY
+        FIRST_FRAME_SUBMITTED -> V2FirstFrameState.FIRST_FRAME_SUBMITTED
+        OUTPUT_VERIFIED -> V2FirstFrameState.SURFACE_OUTPUT_VERIFIED
+        FAILED -> V2FirstFrameState.FAILED
+        RELEASED -> V2FirstFrameState.RELEASED
+    }
+}
+
+data class V2ReadyEvent(
+    val event: V2LifecycleEvent,
+    val hostInstanceId: Long,
+    val contextGeneration: Int,
+    val surfaceGeneration: Int,
+    val sequence: Int,
+    val timestampNanos: Long,
+    val reason: String,
+    val firstFrameState: V2FirstFrameState = event.defaultFirstFrameState(),
+    val initFailure: ShaderUniformContract.InitFailureRecord? = null,
+    val diagnostic: WaterScene3DRenderer.DiagnosticSnapshot? = null,
+)
+
+data class ShotCaptureOutcome(
+    val png: ByteArray?,
+    val width: Int,
+    val height: Int,
+    val status: String,
+    val reason: String?,
+    val contextGeneration: Int,
+    val surfaceGeneration: Int,
+    val frameId: Long,
+    val executedPasses: List<String>,
+    val hostInstanceId: Long = -1L,
+    val independentLayerReport: Map<String, Any> = emptyMap(),
+    val textureSourceReport: Map<String, Any> = emptyMap(),
+    val diagnostic: WaterScene3DRenderer.DiagnosticSnapshot? = null,
+    val captureSource: String = "NONE",
+    val frozenRuntimeSnapshot: com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot? = null,
+)
+
+class WaterGLSurfaceView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+) : GLSurfaceView(context, attrs) {
+
+    private val scene3d = WaterScene3D()
+    val renderer3d = WaterScene3DRenderer(scene3d)
+    val profiler get() = renderer3d.profiler
+    val quality get() = renderer3d.quality
+
+    /** Unique per-host identity + monotonic event sequence (R06-A C05). */
+    val hostInstanceId: Long = nextHostId()
+    private val eventSequence = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var destroyed = false
+    private val releaseStarted = AtomicBoolean(false)
+    private val releasedEventEmitted = AtomicBoolean(false)
+
+    @Volatile var firstFrameState: V2FirstFrameState = V2FirstFrameState.NONE
+        private set
+
+    /** B09: immutable diagnostic snapshot (never hand out the mutable scene/renderer to the UI thread). */
+    data class HostSnapshot(
+        val sceneConfig: Map<String, Any>,
+        val opticalConfig: Map<String, Any>,
+        val cameraView: FloatArray,
+        val cameraProjection: FloatArray,
+        val cameraViewProjection: FloatArray,
+        val inverseViewProjection: FloatArray,
+        val diagnostic: WaterScene3DRenderer.DiagnosticSnapshot,
+    )
+
+    /**
+     * Called on the GL thread; returns an immutable copy safe to cross threads.
+     * @deprecated R06-D (C10): production evidence uses the fuller [captureEvidenceSnapshot]; this
+     * narrower snapshot is retained only for the frozen B09 test contract.
+     */
+    @Deprecated("Use captureEvidenceSnapshot() for production evidence")
+    fun captureSnapshot(): HostSnapshot = HostSnapshot(
+        sceneConfig = scene3d.sceneConfig(),
+        opticalConfig = scene3d.opticalConfig(),
+        cameraView = scene3d.camera.viewArray(),
+        cameraProjection = scene3d.camera.projectionArray(),
+        cameraViewProjection = scene3d.camera.viewProjectionArray(),
+        inverseViewProjection = scene3d.camera.inverseViewProjectionArray(),
+        diagnostic = renderer3d.diagnosticSnapshot(),
+    )
+
+    /** R06-E: static-background policy/participation supplied by the Screen's UI state. */
+    @Volatile var staticBackgroundMode: String = "STATIC_BACKGROUND_AUTO"
+    @Volatile var staticBackgroundParticipation: String = "UNKNOWN"
+    @Volatile var v1HostMounted: Boolean = true
+
+    fun hasLiveGlSurface(): Boolean =
+        !destroyed && renderer3d.canRender && glRenderer.sizeW > 1 && glRenderer.sizeH > 1
+
+    fun currentFrameId(): Long = frameCount
+
+    fun currentContextGeneration(): Int = renderer3d.contextGeneration
+
+    fun bubbleTrajectorySnapshot(): Map<String, Any> = mapOf(
+        "host_instance_id" to hostInstanceId,
+        "context_generation" to renderer3d.contextGeneration,
+        "frame_id" to frameCount,
+        "active_bubble_count" to renderer3d.activeBubbleCount(),
+        "depth_layers" to renderer3d.bubbleDepthDistribution(),
+        "samples" to renderer3d.bubbleTrajectorySample(8),
+        "wave_seed" to scene3d.sceneSeed,
+        "wave_seed_phase" to scene3d.waveSeedPhase,
+        "light_direction" to listOf(scene3d.lightDirection.x, scene3d.lightDirection.y, scene3d.lightDirection.z),
+    )
+
+    fun captureEvidenceSnapshot(
+        capturedPngs: Map<String, ByteArray> = emptyMap(),
+        captureManifest: Map<String, Any> = emptyMap(),
+    ): com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot {
+        val diag = renderer3d.diagnosticSnapshot()
+        val effectiveSurfGen = renderer3d.surfaceOutputGeneration.takeIf { it > 0 } ?: surfaceGeneration
+        return com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot(
+            contextGeneration = renderer3d.contextGeneration,
+            surfaceGeneration = effectiveSurfGen,
+            frameId = frameCount,
+            timestampNanos = System.nanoTime(),
+            actualRenderer = diag.actualRendererPath,
+            readyStage = diag.readyStage,
+            outputEvidenceLevel = diag.outputEvidenceLevel,
+            effectiveParameters = renderer3d.effectiveQualityParams.toMap(),
+            seed = scene3d.sceneSeed,
+            waveSeedPhase = scene3d.waveSeedPhase,
+            sceneConfig = scene3d.sceneConfig(),
+            opticalConfig = scene3d.opticalConfig(),
+            cameraMatrices = mapOf(
+                "view" to scene3d.camera.viewArray().copyOf(),
+                "projection" to scene3d.camera.projectionArray().copyOf(),
+                "view_projection" to scene3d.camera.viewProjectionArray().copyOf(),
+                "inverse_view_projection" to scene3d.camera.inverseViewProjectionArray().copyOf(),
+            ),
+            diagnostic = diag,
+            profilerSnapshot = renderer3d.profiler.snapshot(),
+            qualityLabel = renderer3d.quality.current.label,
+            qualityTransitions = renderer3d.quality.transitions().map { "${it.from.label}->${it.to.label}:${it.reason}" },
+            gpuCapabilities = diag.gpuCapabilities.toMap(),
+            capturedPngs = capturedPngs.mapValues { it.value.copyOf() },
+            captureManifest = captureManifest.toMap(),
+            staticBackgroundMode = staticBackgroundMode,
+            staticBackgroundParticipation = staticBackgroundParticipation,
+            v1HostMounted = v1HostMounted,
+            independentLayerReport = renderer3d.independentLayerReport(),
+            textureSourceReport = renderer3d.textureSourceReport(),
+            hostInstanceId = hostInstanceId,
+            dynamicEvidence = bubbleTrajectorySnapshot(),
+        )
+    }
+
+    /** Queue a full snapshot capture onto the GL thread, then deliver it on [callback]. */
+    fun captureEvidenceAsync(
+        capturedPngs: Map<String, ByteArray> = emptyMap(),
+        captureManifest: Map<String, Any> = emptyMap(),
+        callback: (com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot) -> Unit,
+    ) {
+        if (destroyed) {
+            Handler(Looper.getMainLooper()).post {
+                callback(captureEvidenceSnapshot(capturedPngs, captureManifest))
+            }
+            return
+        }
+        queueEvent {
+            val snap = captureEvidenceSnapshot(capturedPngs, captureManifest)
+            Handler(Looper.getMainLooper()).post {
+                callback(snap)
+            }
+        }
+    }
+
+    @Volatile var params: WaterSceneParams = WaterSceneParams()
+    @Volatile var seedEpoch: Int = 0
+    @Volatile var resetEpoch: Int = 0
+    @Volatile var debugModeRequested: DebugMode = DebugMode.NEUTRAL
+    @Volatile var pausedRequested: Boolean = false
+    @Volatile var frozenTimeRequested: Float? = null
+
+    /** R06-A C05: typed event callback. */
+    var onReadyEvent: ((V2ReadyEvent) -> Unit)? = null
+    /** Legacy bridge retained for existing callers; ONLY called at verified/failed, NEVER on draw submit. */
+    var onReady: ((Boolean, String) -> Unit)? = null
+    var onFrameStats: ((Float, Boolean) -> Unit)? = null
+    var onTab04Stats: ((cpuSubmitMs: Float, firstFrame: Boolean, fps: Float, p95Ms: Float, activeBubbles: Int, frameId: Long, gpuTimingStatus: String) -> Unit)? = null
+    var onQuality: ((String) -> Unit)? = null
+
+    /**
+     * R06-A/F02: PixelCopy-based surface-output verifier returning real verification level and reason.
+     * Installed by default or overridden in tests.
+     */
+    var surfaceOutputVerifier: ((
+        metadata: SurfaceOutputImageValidator.RenderMetadata,
+        callback: (WaterScene3DRenderer.OutputEvidenceLevel, String) -> Unit,
+    ) -> Unit)? = null
+
+    private val watchdogHandler = Handler(Looper.getMainLooper())
+    private val watchdogRunnable = object : Runnable {
+        override fun run() {
+            if (destroyed) return
+            if (firstFrameState == V2FirstFrameState.SURFACE_OUTPUT_VERIFIED ||
+                firstFrameState == V2FirstFrameState.FAILED ||
+                firstFrameState == V2FirstFrameState.RELEASED ||
+                renderer3d.firstFrameOutputVerified ||
+                renderer3d.rendererReady
+            ) {
+                return
+            }
+            renderer3d.checkStartupWatchdog(WATCHDOG_TIMEOUT_MS)
+            val stall = renderer3d.startupStall
+            if (stall != null) {
+                failLifecycle(
+                    reason = renderer3d.frozenInitFailure?.failureReason ?: stall.reason,
+                    initFailure = renderer3d.frozenInitFailure,
+                    diagnostic = renderer3d.diagnosticSnapshot(),
+                )
+            } else {
+                watchdogHandler.postDelayed(this, WATCHDOG_POLL_MS)
+            }
+        }
+    }
+
+    @Volatile private var verifyThread: HandlerThread? = null
+    @Volatile private var verifyHandler: Handler? = null
+    private val verifyLock = Any()
+
+    private fun getOrCreateVerifyHandler(): Handler? {
+        if (destroyed) return null
+        synchronized(verifyLock) {
+            if (destroyed) return null
+            val existing = verifyHandler
+            if (existing != null) return existing
+            val t = HandlerThread("YujianPixelCopy").apply { start() }
+            val h = Handler(t.looper)
+            verifyThread = t
+            verifyHandler = h
+            return h
+        }
+    }
+
+    private fun stopVerifyThreadSafely() {
+        synchronized(verifyLock) {
+            verifyHandler?.removeCallbacksAndMessages(null)
+            verifyHandler = null
+            verifyThread?.quitSafely()
+            verifyThread = null
+        }
+    }
+
+    private fun emitEvent(
+        event: V2LifecycleEvent,
+        reason: String,
+        stateOverride: V2FirstFrameState = event.defaultFirstFrameState(),
+        allowWhenDestroyed: Boolean = false,
+        initFailure: ShaderUniformContract.InitFailureRecord? = null,
+        diagnostic: WaterScene3DRenderer.DiagnosticSnapshot? = null,
+    ) {
+        if (destroyed && !allowWhenDestroyed) return
+        firstFrameState = stateOverride
+        val e = V2ReadyEvent(
+            event = event,
+            hostInstanceId = hostInstanceId,
+            contextGeneration = renderer3d.contextGeneration,
+            surfaceGeneration = surfaceGeneration,
+            sequence = eventSequence.incrementAndGet(),
+            timestampNanos = System.nanoTime(),
+            reason = reason,
+            firstFrameState = stateOverride,
+            initFailure = initFailure,
+            diagnostic = diagnostic,
+        )
+        onReadyEvent?.invoke(e)
+    }
+
+    private fun failLifecycle(
+        reason: String,
+        initFailure: ShaderUniformContract.InitFailureRecord? = renderer3d.frozenInitFailure,
+        diagnostic: WaterScene3DRenderer.DiagnosticSnapshot? = renderer3d.diagnosticSnapshot(),
+    ) {
+        if (destroyed) return
+        if (firstFrameState == V2FirstFrameState.FAILED || firstFrameState == V2FirstFrameState.RELEASED) return
+        watchdogHandler.removeCallbacks(watchdogRunnable)
+        firstFrameState = V2FirstFrameState.FAILED
+        val effectiveReason = initFailure?.failureReason?.takeIf { it.isNotBlank() } ?: reason
+        emitEvent(
+            event = V2LifecycleEvent.FAILED,
+            reason = effectiveReason,
+            stateOverride = V2FirstFrameState.FAILED,
+            initFailure = initFailure,
+            diagnostic = diagnostic,
+        )
+        onReady?.invoke(false, effectiveReason)
+    }
+
+    // ---- F04 Mode Capture state (GL thread driven, no fixed sleep) ----
+    private data class PendingShotCapture(
+        val spec: EvidenceCaptureController.ShotSpec,
+        val minFrameCount: Long,
+        val contextGen: Int,
+        val surfaceGen: Int,
+        val callback: (ShotCaptureOutcome) -> Unit,
+    )
+
+    @Volatile private var pendingShotCapture: PendingShotCapture? = null
+    @Volatile private var pendingRestoreMinFrame: Long = 0L
+    @Volatile private var pendingRestoreCallback: (() -> Unit)? = null
+    @Volatile private var inCaptureSession: Boolean = false
+
+    fun beginCaptureSession() {
+        inCaptureSession = true
+    }
+
+    fun isInCaptureSession(): Boolean = inCaptureSession
+
+    fun endCaptureSessionAndRestore(onDone: () -> Unit) {
+        if (destroyed) {
+            inCaptureSession = false
+            pendingRestoreCallback = null
+            Handler(Looper.getMainLooper()).post(onDone)
+            return
+        }
+        queueEvent {
+            pendingShotCapture = null
+            inCaptureSession = false
+            scene3d.captureCameraOffsetX = null
+            scene3d.captureCameraPitchDeg = null
+            params.applyTo(scene3d)
+            renderer3d.debugMode = debugModeRequested
+            renderer3d.volumetricEnabled = params.volumetricEnabled
+            renderer3d.bubblesEnabled = params.bubblesEnabled
+            val frozen = frozenTimeRequested
+            if (frozen == null) scene3d.clock.unfreeze() else scene3d.clock.freezeAt(frozen)
+            if (pausedRequested) scene3d.clock.pause(System.nanoTime())
+            else scene3d.clock.resume(System.nanoTime())
+            if (renderer3d.canRender && glRenderer.sizeW > 1 && glRenderer.sizeH > 1) {
+                pendingRestoreMinFrame = frameCount + 1L
+                pendingRestoreCallback = onDone
+                requestRender()
+            } else {
+                pendingRestoreCallback = null
+                Handler(Looper.getMainLooper()).post(onDone)
+            }
+        }
+    }
+
+    /**
+     * R06-F (F04): apply [spec] on GL thread, wait for at least 2 rendered frames AFTER mode apply,
+     * then capture output via PixelCopy (or glReadPixels fallback) + SurfaceOutputImageValidator.
+     * Returns NOT_CAPTURED immediately when no live EGL surface exists.
+     */
+    fun captureModeShotAsync(
+        spec: EvidenceCaptureController.ShotSpec,
+        callback: (ShotCaptureOutcome) -> Unit,
+    ) {
+        if (destroyed || !renderer3d.canRender || glRenderer.sizeW <= 1 || glRenderer.sizeH <= 1) {
+            callback(
+                ShotCaptureOutcome(
+                    png = null, width = 0, height = 0, status = "NOT_CAPTURED",
+                    reason = if (destroyed) "HOST_DESTROYED" else "GPU_RUNTIME_PENDING_NO_EGL_SURFACE",
+                    contextGeneration = renderer3d.contextGeneration, surfaceGeneration = surfaceGeneration,
+                    frameId = frameCount, executedPasses = emptyList(), hostInstanceId = hostInstanceId,
+                ),
+            )
+            return
+        }
+        queueEvent {
+            if (destroyed || !renderer3d.canRender) {
+                callback(
+                    ShotCaptureOutcome(
+                        png = null, width = 0, height = 0, status = "NOT_CAPTURED",
+                        reason = "GPU_RUNTIME_PENDING_CONTEXT_LOST",
+                        contextGeneration = renderer3d.contextGeneration, surfaceGeneration = surfaceGeneration,
+                        frameId = frameCount, executedPasses = emptyList(), hostInstanceId = hostInstanceId,
+                    ),
+                )
+                return@queueEvent
+            }
+            inCaptureSession = true
+            params.applyTo(scene3d)
+            renderer3d.debugMode = when (spec.debugMode) {
+                "DEPTH" -> DebugMode.DEPTH
+                "NORMAL" -> DebugMode.NORMAL
+                "WIREFRAME" -> DebugMode.WIREFRAME
+                "CAUSTICS_ONLY" -> DebugMode.CAUSTICS_ONLY
+                "OPTICS_ONLY" -> DebugMode.OPTICS_ONLY
+                "VOLUME_LIGHT_ONLY" -> DebugMode.VOLUME_LIGHT_ONLY
+                else -> DebugMode.NEUTRAL
+            }
+            renderer3d.volumetricEnabled = spec.volume && params.volumetricEnabled
+            renderer3d.bubblesEnabled = spec.particles && params.bubblesEnabled
+            scene3d.captureCameraOffsetX = when (spec.cameraPose) {
+                "LEFT" -> -1.8f
+                "RIGHT" -> 1.8f
+                else -> null
+            }
+            scene3d.captureCameraPitchDeg = null
+            if (spec.freezeTime) {
+                scene3d.clock.freezeAt(CAPTURE_FROZEN_TIME_SEC)
+            } else {
+                scene3d.clock.unfreeze()
+                scene3d.clock.resume(System.nanoTime())
+            }
+            pendingShotCapture = PendingShotCapture(
+                spec = spec,
+                minFrameCount = frameCount + 2L,
+                contextGen = renderer3d.contextGeneration,
+                surfaceGen = surfaceGeneration,
+                callback = callback,
+            )
+            requestRender()
+        }
+    }
+
+    private val glRenderer = object : Renderer {
+        @Volatile var sizeW = 0
+        @Volatile var sizeH = 0
+
+        private var lastSeedEpoch = -1
+        private var lastResetEpoch = -1
+        private var lastSubmittedCtxGen = -1
+        private var lastSubmittedSurfGen = -1
+        @Volatile private var verifyingInFlight = false
+        @Volatile private var verifyAttempts = 0
+        @Volatile private var verifyStartedMs = 0L
+
+        override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+            if (destroyed) return
+            // R06-A §04.3: context + size-INDEPENDENT init only; NO 1x1 FBO here.
+            params.applyTo(scene3d)
+            surfaceGeneration = 0
+            renderer3d.init()
+            renderer3d.armWatchdog()
+            lastSeedEpoch = -1
+            lastSubmittedCtxGen = -1
+            lastSubmittedSurfGen = -1
+            verifyingInFlight = false
+            verifyAttempts = 0
+            verifyStartedMs = 0L
+            watchdogHandler.removeCallbacks(watchdogRunnable)
+            watchdogHandler.postDelayed(watchdogRunnable, WATCHDOG_TIMEOUT_MS)
+            val e = GLES30.glGetError()
+            if (renderer3d.readyStage == WaterScene3DRenderer.ReadyStage.FAILED) {
+                val initFail = renderer3d.frozenInitFailure
+                val diagSnap = renderer3d.diagnosticSnapshot()
+                val realReason = initFail?.failureReason?.takeIf { it.isNotBlank() }
+                    ?: renderer3d.startupStall?.reason?.takeIf { it.isNotBlank() }
+                    ?: "INIT_FAILED at ${initFail?.lastSuccessfulStage ?: "UNKNOWN"} gl=0x${Integer.toHexString(e)}"
+                failLifecycle(realReason, initFail, diagSnap)
+            } else {
+                emitEvent(
+                    V2LifecycleEvent.INITIALIZING,
+                    "gen=${renderer3d.contextGeneration} resources initializing",
+                    V2FirstFrameState.RESOURCES_INITIALIZING,
+                )
+            }
+        }
+
+        override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+            if (destroyed) return
+            val prevW = sizeW
+            val prevH = sizeH
+            val prevSurfGen = surfaceGeneration
+            val newW = width.coerceAtLeast(0)
+            val newH = height.coerceAtLeast(0)
+            val sizeChanged = prevW != newW || prevH != newH
+            sizeW = newW
+            sizeH = newH
+            renderer3d.resize(sizeW, sizeH)
+            val rendererSurfGen = renderer3d.surfaceOutputGeneration
+            if (sizeChanged && prevW > 1 && prevH > 1 && newW > 1 && newH > 1 &&
+                rendererSurfGen == prevSurfGen && renderer3d.canRender
+            ) {
+                renderer3d.invalidateSurfaceOutputVerification(prevSurfGen + 1)
+            }
+            surfaceGeneration = renderer3d.surfaceOutputGeneration.takeIf { it > 0 } ?: prevSurfGen
+            val surfGenAdvanced = surfaceGeneration != prevSurfGen
+            if (renderer3d.canRender) {
+                if (surfGenAdvanced ||
+                    firstFrameState.ordinal < V2FirstFrameState.RESOURCES_READY.ordinal ||
+                    firstFrameState == V2FirstFrameState.FAILED
+                ) {
+                    lastSubmittedCtxGen = -1
+                    lastSubmittedSurfGen = -1
+                    verifyingInFlight = false
+                    verifyAttempts = 0
+                    verifyStartedMs = 0L
+                    renderer3d.armWatchdog()
+                    watchdogHandler.removeCallbacks(watchdogRunnable)
+                    watchdogHandler.postDelayed(watchdogRunnable, WATCHDOG_TIMEOUT_MS)
+                    emitEvent(
+                        V2LifecycleEvent.RESOURCES_READY,
+                        "surface=${sizeW}x${sizeH} gen=${renderer3d.contextGeneration} sgen=$surfaceGeneration",
+                        V2FirstFrameState.RESOURCES_READY,
+                    )
+                }
+            } else if (renderer3d.readyStage == WaterScene3DRenderer.ReadyStage.WAITING_SURFACE_SIZE) {
+                emitEvent(
+                    V2LifecycleEvent.INITIALIZING,
+                    "waiting surface size (${sizeW}x${sizeH}) gen=${renderer3d.contextGeneration}",
+                    V2FirstFrameState.RESOURCES_INITIALIZING,
+                )
+            } else if (renderer3d.readyStage == WaterScene3DRenderer.ReadyStage.FAILED || renderer3d.startupStall != null) {
+                val initFail = renderer3d.frozenInitFailure
+                val diagSnap = renderer3d.diagnosticSnapshot()
+                failLifecycle(
+                    reason = initFail?.failureReason ?: renderer3d.startupStall?.reason ?: "surface FBO incomplete",
+                    initFailure = initFail,
+                    diagnostic = diagSnap,
+                )
+            }
+        }
+
+        override fun onDrawFrame(gl: GL10?) {
+            if (destroyed) return
+            if (!renderer3d.canRender) return
+            val now = System.nanoTime()
+            profiler.onUiFrame(now)
+            profiler.onRendererLoop(now)
+
+            if (!inCaptureSession) {
+                // C09: full Reset first (no EGL rebuild), then seed reseed if also changed.
+                if (lastResetEpoch != resetEpoch) {
+                    lastResetEpoch = resetEpoch
+                    renderer3d.applyReset()
+                    lastSeedEpoch = seedEpoch
+                    lastSubmittedCtxGen = -1
+                    verifyingInFlight = false
+                    verifyAttempts = 0
+                }
+                if (lastSeedEpoch != seedEpoch) {
+                    lastSeedEpoch = seedEpoch
+                    renderer3d.applyReseed(seedEpoch)
+                }
+            }
+
+            val t = scene3d.clock.elapsedSeconds(now, true)
+            renderer3d.render(t, sizeW, sizeH)
+            frameCount++
+
+            // C06 Q7: real quality tier requested safety degradation to V1.
+            if (renderer3d.consumeV1FallbackRequest()) {
+                renderer3d.degradeToFailed("QUALITY_TIER_Q7_SAFETY_FALLBACK_TO_V1")
+                failLifecycle("QUALITY_TIER_Q7_SAFETY_FALLBACK_TO_V1")
+                return
+            }
+
+            // P0-02: notify post-capture restore only after at least one restored NEUTRAL frame draws.
+            val restoreCb = pendingRestoreCallback
+            if (restoreCb != null && !inCaptureSession && frameCount >= pendingRestoreMinFrame) {
+                pendingRestoreCallback = null
+                Handler(Looper.getMainLooper()).post(restoreCb)
+            }
+
+            // F04 + P0-02 pending shot capture: freeze Shot 05 GL snapshot at exact capture frame,
+            // then run Surface PixelCopy (preferred) or glReadPixels backup.
+            val shotReq = pendingShotCapture
+            if (shotReq != null &&
+                frameCount >= shotReq.minFrameCount &&
+                shotReq.contextGen == renderer3d.contextGeneration &&
+                shotReq.surfaceGen == surfaceGeneration
+            ) {
+                pendingShotCapture = null
+                val diagSnap = renderer3d.diagnosticSnapshot()
+                val layerReport = renderer3d.independentLayerReport()
+                val texReport = renderer3d.textureSourceReport()
+                val frozenSnap = if (shotReq.spec.name == "05_TAB03_V2_DEFAULT") {
+                    captureEvidenceSnapshot()
+                } else null
+                val meta = SurfaceOutputImageValidator.RenderMetadata(
+                    hostInstanceId = hostInstanceId,
+                    contextGeneration = renderer3d.contextGeneration,
+                    surfaceGeneration = surfaceGeneration,
+                    frameId = frameCount,
+                    executedPasses = diagSnap.passOrder,
+                    expectedHostInstanceId = hostInstanceId,
+                    expectedContextGeneration = renderer3d.contextGeneration,
+                    expectedSurfaceGeneration = surfaceGeneration,
+                    glError = diagSnap.glError,
+                    readyStage = diagSnap.readyStage,
+                )
+                captureCurrentFrameFromSurfaceOrGl(
+                    spec = shotReq.spec,
+                    meta = meta,
+                    w = sizeW,
+                    h = sizeH,
+                    layerReport = layerReport,
+                    textureReport = texReport,
+                    diagnostic = diagSnap,
+                    frozenSnapshot = frozenSnap,
+                    callback = shotReq.callback,
+                )
+            }
+
+            // F01 + F02: strict first-frame state machine. NEVER invoke onReady(true) at FIRST_FRAME_SUBMITTED!
+            if (renderer3d.firstFrameSubmitted && !renderer3d.firstFrameOutputVerified) {
+                val ctxGen = renderer3d.contextGeneration
+                val surfGen = surfaceGeneration
+                if (lastSubmittedCtxGen != ctxGen || lastSubmittedSurfGen != surfGen) {
+                    lastSubmittedCtxGen = ctxGen
+                    lastSubmittedSurfGen = surfGen
+                    emitEvent(
+                        V2LifecycleEvent.FIRST_FRAME_SUBMITTED,
+                        "draw submitted gen=$ctxGen frame=$frameCount; awaiting surface-output verification",
+                        V2FirstFrameState.FIRST_FRAME_SUBMITTED,
+                    )
+                }
+                maybeStartPixelCopyVerification(ctxGen, surfGen)
+            }
+
+            onQuality?.invoke(renderer3d.quality.current.label)
+            onFrameStats?.invoke(renderer3d.lastCpuSubmitMs, renderer3d.firstValidFrameDrawn)
+            if (frameCount == 1L || frameCount % 12L == 0L) {
+                val p95 = renderer3d.profiler.currentPresentP95Ms()
+                val fps = if (p95 > 0.1f) (1000f / p95).coerceIn(0f, 120f) else 0f
+                val gpuStatus = if (renderer3d.profiler.gpuTimingAvailable) "EXT_DISJOINT_TIMER_QUERY" else "GPU_TIMING_UNAVAILABLE"
+                onTab04Stats?.invoke(
+                    renderer3d.lastCpuSubmitMs,
+                    renderer3d.firstValidFrameDrawn,
+                    fps,
+                    p95,
+                    renderer3d.activeBubbleCount(),
+                    frameCount,
+                    gpuStatus,
+                )
+            }
+        }
+
+        private fun maybeStartPixelCopyVerification(ctxGen: Int, surfGen: Int) {
+            val verifier = surfaceOutputVerifier ?: return
+            if (destroyed || verifyingInFlight || renderer3d.firstFrameOutputVerified) return
+            if (firstFrameState == V2FirstFrameState.FAILED || firstFrameState == V2FirstFrameState.RELEASED) return
+            if (verifyStartedMs == 0L) verifyStartedMs = System.currentTimeMillis()
+            if (System.currentTimeMillis() - verifyStartedMs > VERIFY_TIMEOUT_MS) {
+                renderer3d.degradeToFailed("SURFACE_OUTPUT_VERIFY_TIMEOUT_MS_${VERIFY_TIMEOUT_MS}")
+                failLifecycle("SURFACE_OUTPUT_VERIFY_TIMEOUT_MS_${VERIFY_TIMEOUT_MS}")
+                return
+            }
+            if (verifyAttempts >= MAX_VERIFY_ATTEMPTS) {
+                val reason = "SURFACE_OUTPUT_VERIFY_FAILED_AFTER_${MAX_VERIFY_ATTEMPTS}_ATTEMPTS"
+                renderer3d.degradeToFailed(reason)
+                failLifecycle(reason)
+                return
+            }
+            verifyingInFlight = true
+            verifyAttempts++
+            renderer3d.markOutputVerifying()
+            emitEvent(
+                V2LifecycleEvent.FIRST_FRAME_SUBMITTED,
+                "verifying surface output attempt=$verifyAttempts/$MAX_VERIFY_ATTEMPTS",
+                V2FirstFrameState.SURFACE_OUTPUT_VERIFYING,
+            )
+            val diagSnap = renderer3d.diagnosticSnapshot()
+            val meta = SurfaceOutputImageValidator.RenderMetadata(
+                hostInstanceId = hostInstanceId,
+                contextGeneration = ctxGen,
+                surfaceGeneration = surfGen,
+                frameId = frameCount,
+                executedPasses = diagSnap.passOrder,
+                expectedHostInstanceId = hostInstanceId,
+                expectedContextGeneration = ctxGen,
+                expectedSurfaceGeneration = surfGen,
+                glError = diagSnap.glError,
+                readyStage = diagSnap.readyStage,
+            )
+            verifier(meta) { level, reason ->
+                if (destroyed) return@verifier
+                queueEvent {
+                    verifyingInFlight = false
+                    if (destroyed ||
+                        ctxGen != renderer3d.contextGeneration ||
+                        surfGen != surfaceGeneration ||
+                        surfGen != renderer3d.surfaceOutputGeneration
+                    ) {
+                        return@queueEvent
+                    }
+                    if (level.ordinal >= WaterScene3DRenderer.OutputEvidenceLevel.SURFACE_OUTPUT_VERIFIED.ordinal) {
+                        renderer3d.markOutputVerified(level)
+                        if (renderer3d.firstFrameOutputVerified) {
+                            renderer3d.markPresented()
+                            watchdogHandler.removeCallbacks(watchdogRunnable)
+                            emitEvent(
+                                V2LifecycleEvent.OUTPUT_VERIFIED,
+                                "level=${level.name} ($reason)",
+                                V2FirstFrameState.SURFACE_OUTPUT_VERIFIED,
+                            )
+                            onReady?.invoke(true, "surface output verified gen=$ctxGen")
+                        }
+                    } else if (verifyAttempts >= MAX_VERIFY_ATTEMPTS ||
+                        System.currentTimeMillis() - verifyStartedMs > VERIFY_TIMEOUT_MS
+                    ) {
+                        val failReason = "SURFACE_OUTPUT_REJECTED: $reason"
+                        renderer3d.degradeToFailed(failReason)
+                        failLifecycle(failReason)
+                    } else {
+                        // Retry on next frame after short backoff without blocking UI thread
+                        getOrCreateVerifyHandler()?.postDelayed({
+                            if (!destroyed) requestRender()
+                        }, VERIFY_RETRY_DELAY_MS)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun captureCurrentFrameFromSurfaceOrGl(
+        spec: EvidenceCaptureController.ShotSpec,
+        meta: SurfaceOutputImageValidator.RenderMetadata,
+        w: Int,
+        h: Int,
+        layerReport: Map<String, Any>,
+        textureReport: Map<String, Any>,
+        diagnostic: WaterScene3DRenderer.DiagnosticSnapshot?,
+        frozenSnapshot: com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot? = null,
+        callback: (ShotCaptureOutcome) -> Unit,
+    ) {
+        if (w <= 1 || h <= 1 || destroyed) {
+            callback(
+                ShotCaptureOutcome(
+                    null, 0, 0, "NOT_CAPTURED", "INVALID_SURFACE_SIZE_${w}x${h}",
+                    meta.contextGeneration, meta.surfaceGeneration, meta.frameId, meta.executedPasses,
+                    hostInstanceId = meta.hostInstanceId,
+                    captureSource = "NONE",
+                    frozenRuntimeSnapshot = frozenSnapshot,
+                ),
+            )
+            return
+        }
+        // Always capture a backup glReadPixels buffer cleanly on the GL thread in case PixelCopy
+        // fails or API < 26, but explicitly distinguish PIXELCOPY_SURFACE vs GL_READBACK_BACKUP.
+        val readbackBmp = readGlFramebufferBitmap(w, h)
+        val hnd = getOrCreateVerifyHandler()
+        val viewW = width
+        val viewH = height
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isAttachedToWindow && hnd != null && viewW > 1 && viewH > 1) {
+            var surfaceBmp: Bitmap? = null
+            try {
+                val copyTarget = createBitmap(viewW, viewH).also { surfaceBmp = it }
+                PixelCopy.request(
+                    this,
+                    copyTarget,
+                    { result ->
+                        if (result == PixelCopy.SUCCESS) {
+                            readbackBmp?.recycle()
+                            validateAndEncodeCaptureBitmap(
+                                bmp = copyTarget,
+                                spec = spec,
+                                meta = meta,
+                                captureSource = CAPTURE_SOURCE_PIXELCOPY_SURFACE,
+                                layerReport = layerReport,
+                                textureReport = textureReport,
+                                diagnostic = diagnostic,
+                                frozenSnapshot = frozenSnapshot,
+                                callback = callback,
+                            )
+                        } else {
+                            copyTarget.recycle()
+                            if (readbackBmp != null) {
+                                validateAndEncodeCaptureBitmap(
+                                    bmp = readbackBmp,
+                                    spec = spec,
+                                    meta = meta,
+                                    captureSource = CAPTURE_SOURCE_GL_READBACK_BACKUP,
+                                    layerReport = layerReport,
+                                    textureReport = textureReport,
+                                    diagnostic = diagnostic,
+                                    frozenSnapshot = frozenSnapshot,
+                                    callback = callback,
+                                )
+                            } else {
+                                callback(
+                                    ShotCaptureOutcome(
+                                        null, w, h, "NOT_CAPTURED", "PIXELCOPY_ERROR_$result",
+                                        meta.contextGeneration, meta.surfaceGeneration, meta.frameId, meta.executedPasses,
+                                        hostInstanceId = meta.hostInstanceId,
+                                        independentLayerReport = layerReport,
+                                        textureSourceReport = textureReport,
+                                        diagnostic = diagnostic,
+                                        captureSource = "NONE",
+                                        frozenRuntimeSnapshot = frozenSnapshot,
+                                    ),
+                                )
+                            }
+                        }
+                    },
+                    hnd,
+                )
+            } catch (t: Throwable) {
+                surfaceBmp?.let { if (!it.isRecycled) it.recycle() }
+                if (readbackBmp != null) {
+                    hnd.post {
+                        validateAndEncodeCaptureBitmap(
+                            bmp = readbackBmp,
+                            spec = spec,
+                            meta = meta,
+                            captureSource = CAPTURE_SOURCE_GL_READBACK_BACKUP,
+                            layerReport = layerReport,
+                            textureReport = textureReport,
+                            diagnostic = diagnostic,
+                            frozenSnapshot = frozenSnapshot,
+                            callback = callback,
+                        )
+                    }
+                } else {
+                    callback(
+                        ShotCaptureOutcome(
+                            null, w, h, "NOT_CAPTURED", "PIXELCOPY_EXCEPTION_${t.message}",
+                            meta.contextGeneration, meta.surfaceGeneration, meta.frameId, meta.executedPasses,
+                            hostInstanceId = meta.hostInstanceId,
+                            independentLayerReport = layerReport,
+                            textureSourceReport = textureReport,
+                            diagnostic = diagnostic,
+                            captureSource = "NONE",
+                            frozenRuntimeSnapshot = frozenSnapshot,
+                        ),
+                    )
+                }
+            }
+        } else if (readbackBmp != null) {
+            if (hnd != null) {
+                hnd.post {
+                    validateAndEncodeCaptureBitmap(
+                        bmp = readbackBmp,
+                        spec = spec,
+                        meta = meta,
+                        captureSource = CAPTURE_SOURCE_GL_READBACK_BACKUP,
+                        layerReport = layerReport,
+                        textureReport = textureReport,
+                        diagnostic = diagnostic,
+                        frozenSnapshot = frozenSnapshot,
+                        callback = callback,
+                    )
+                }
+            } else {
+                readbackBmp.recycle()
+                callback(
+                    ShotCaptureOutcome(
+                        null, w, h, "NOT_CAPTURED", "VERIFY_WORKER_UNAVAILABLE",
+                        meta.contextGeneration, meta.surfaceGeneration, meta.frameId, meta.executedPasses,
+                        hostInstanceId = meta.hostInstanceId,
+                        independentLayerReport = layerReport,
+                        textureSourceReport = textureReport,
+                        diagnostic = diagnostic,
+                        captureSource = "NONE",
+                        frozenRuntimeSnapshot = frozenSnapshot,
+                    ),
+                )
+            }
+        } else {
+            callback(
+                ShotCaptureOutcome(
+                    null, w, h, "NOT_CAPTURED", "GPU_READBACK_UNAVAILABLE",
+                    meta.contextGeneration, meta.surfaceGeneration, meta.frameId, meta.executedPasses,
+                    hostInstanceId = meta.hostInstanceId,
+                    independentLayerReport = layerReport,
+                    textureSourceReport = textureReport,
+                    diagnostic = diagnostic,
+                    captureSource = "NONE",
+                    frozenRuntimeSnapshot = frozenSnapshot,
+                ),
+            )
+        }
+    }
+
+    private fun readGlFramebufferBitmap(w: Int, h: Int): Bitmap? {
+        return try {
+            GLES30.glFinish()
+            GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, 0)
+            val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+            GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+            if (GLES30.glGetError() != GLES30.GL_NO_ERROR) return null
+            val raw = ByteArray(w * h * 4)
+            buf.rewind()
+            buf.get(raw)
+            // Flip OpenGL bottom-up rows to top-down ARGB_8888 pixels.
+            val pixels = IntArray(w * h)
+            for (y in 0 until h) {
+                val srcRow = (h - 1 - y) * w * 4
+                val dstRow = y * w
+                for (x in 0 until w) {
+                    val i = srcRow + x * 4
+                    val r = raw[i].toInt() and 0xFF
+                    val g = raw[i + 1].toInt() and 0xFF
+                    val b = raw[i + 2].toInt() and 0xFF
+                    val a = raw[i + 3].toInt() and 0xFF
+                    pixels[dstRow + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @Volatile private var surfaceGeneration: Int = 0
+    @Volatile private var frameCount: Long = 0L
+
+    companion object {
+        const val WATCHDOG_TIMEOUT_MS = 2000L
+        const val WATCHDOG_POLL_MS = 250L
+        const val MAX_VERIFY_ATTEMPTS = 3
+        const val VERIFY_RETRY_DELAY_MS = 90L
+        const val VERIFY_TIMEOUT_MS = 1800L
+        const val CAPTURE_FROZEN_TIME_SEC = 1.25f
+        const val CAPTURE_SOURCE_PIXELCOPY_SURFACE = "PIXELCOPY_SURFACE"
+        const val CAPTURE_SOURCE_GL_READBACK_BACKUP = "GL_READBACK_BACKUP"
+        private val hostIdGen = AtomicLong(1)
+        private fun nextHostId(): Long = hostIdGen.getAndIncrement()
+
+        @androidx.annotation.WorkerThread
+        private fun validateAndEncodeCaptureBitmap(
+            bmp: Bitmap,
+            spec: EvidenceCaptureController.ShotSpec,
+            meta: SurfaceOutputImageValidator.RenderMetadata,
+            captureSource: String,
+            layerReport: Map<String, Any>,
+            textureReport: Map<String, Any>,
+            diagnostic: WaterScene3DRenderer.DiagnosticSnapshot?,
+            frozenSnapshot: com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot?,
+            callback: (ShotCaptureOutcome) -> Unit,
+        ) {
+            try {
+                val profile = SurfaceOutputImageValidator.profileForShot(spec.name)
+                val vr = SurfaceOutputImageValidator.validateBitmap(
+                    bitmap = bmp,
+                    metadata = meta.copy(captureSource = captureSource),
+                    profile = profile,
+                    requireLiveMetadata = true,
+                )
+                if (!vr.valid) {
+                    callback(
+                        ShotCaptureOutcome(
+                            png = null, width = vr.width, height = vr.height, status = "INVALID_IMAGE",
+                            reason = vr.reason, contextGeneration = meta.contextGeneration,
+                            surfaceGeneration = meta.surfaceGeneration, frameId = meta.frameId,
+                            executedPasses = meta.executedPasses, hostInstanceId = meta.hostInstanceId,
+                            independentLayerReport = layerReport,
+                            textureSourceReport = textureReport,
+                            diagnostic = diagnostic,
+                            captureSource = captureSource,
+                            frozenRuntimeSnapshot = frozenSnapshot,
+                        ),
+                    )
+                    return
+                }
+                val baos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
+                val bytes = baos.toByteArray()
+                callback(
+                    ShotCaptureOutcome(
+                        png = bytes, width = vr.width, height = vr.height, status = "CAPTURED",
+                        reason = vr.reason, contextGeneration = meta.contextGeneration,
+                        surfaceGeneration = meta.surfaceGeneration, frameId = meta.frameId,
+                        executedPasses = meta.executedPasses, hostInstanceId = meta.hostInstanceId,
+                        independentLayerReport = layerReport,
+                        textureSourceReport = textureReport,
+                        diagnostic = diagnostic,
+                        captureSource = captureSource,
+                        frozenRuntimeSnapshot = frozenSnapshot,
+                    ),
+                )
+            } finally {
+                if (!bmp.isRecycled) bmp.recycle()
+            }
+        }
+    }
+
+    init {
+        setEGLContextClientVersion(3)
+        setRenderer(glRenderer)
+        renderMode = RENDERMODE_CONTINUOUSLY
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (!destroyed && surfaceGeneration == 0) {
+            watchdogHandler.removeCallbacks(watchdogRunnable)
+            watchdogHandler.postDelayed(watchdogRunnable, WATCHDOG_TIMEOUT_MS)
+        }
+    }
+
+    fun setSceneTimeFreeze(seconds: Float?) {
+        frozenTimeRequested = seconds
+        if (seconds == null) scene3d.clock.unfreeze() else scene3d.clock.freezeAt(seconds)
+    }
+
+    /**
+     * R06-F (F01/F02): keep SurfaceView's visibility = VISIBLE so Android creates its SurfaceHolder
+     * and PixelCopy can read real compositor output; V1 covers it in Compose Window order until
+     * SURFACE_OUTPUT_VERIFIED unmounts V1.
+     */
+    fun setOutputVisible(verified: Boolean) {
+        post {
+            if (!destroyed) {
+                visibility = android.view.View.VISIBLE
+                if (verified) requestRender()
+            }
+        }
+    }
+
+    /**
+     * R06-A/F02: PixelCopy-based SURFACE_OUTPUT_VERIFIED verifier (API 26+) running on a dedicated
+     * background HandlerThread, validating non-black / non-clear / spatial variance before ready.
+     */
+    fun installPixelCopyVerifier() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (surfaceOutputVerifier != null) return
+        surfaceOutputVerifier = { metadata, callback ->
+            val handler = getOrCreateVerifyHandler()
+            val w = width.coerceAtLeast(0)
+            val h = height.coerceAtLeast(0)
+            if (destroyed || handler == null || w <= 1 || h <= 1 || !isAttachedToWindow) {
+                callback(WaterScene3DRenderer.OutputEvidenceLevel.DRAW_SUBMITTED, "SURFACE_NOT_READY_${w}x${h}")
+            } else {
+                var bmp: Bitmap? = null
+                try {
+                    val verifyBmp = createBitmap(w, h).also { bmp = it }
+                    PixelCopy.request(
+                        this,
+                        verifyBmp,
+                        { result ->
+                            try {
+                                if (!destroyed) {
+                                    if (result != PixelCopy.SUCCESS) {
+                                        callback(
+                                            WaterScene3DRenderer.OutputEvidenceLevel.DRAW_SUBMITTED,
+                                            "PIXELCOPY_RESULT_$result",
+                                        )
+                                    } else {
+                                        val vr = SurfaceOutputImageValidator.validateBitmap(
+                                            bitmap = verifyBmp,
+                                            metadata = metadata,
+                                            profile = SurfaceOutputImageValidator.ValidationProfile.FULL_SCENE,
+                                            requireLiveMetadata = true,
+                                        )
+                                        if (vr.valid) {
+                                            callback(
+                                                WaterScene3DRenderer.OutputEvidenceLevel.SURFACE_OUTPUT_VERIFIED,
+                                                vr.reason,
+                                            )
+                                        } else {
+                                            callback(
+                                                WaterScene3DRenderer.OutputEvidenceLevel.DRAW_SUBMITTED,
+                                                vr.reason,
+                                            )
+                                        }
+                                    }
+                                }
+                            } finally {
+                                if (!verifyBmp.isRecycled) verifyBmp.recycle()
+                            }
+                        },
+                        handler,
+                    )
+                } catch (t: Throwable) {
+                    bmp?.let { if (!it.isRecycled) it.recycle() }
+                    callback(
+                        WaterScene3DRenderer.OutputEvidenceLevel.DRAW_SUBMITTED,
+                        "PIXELCOPY_THROW_${t.javaClass.simpleName}",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * R06-F (F03): idempotent release that emits V2LifecycleEvent.RELEASED exactly ONCE,
+     * queues GL cleanup onto the GL thread, and stops background/watchdog handlers cleanly.
+     */
+    fun releaseResources() {
+        if (!releaseStarted.compareAndSet(false, true)) return
+        destroyed = true
+        pendingShotCapture = null
+        watchdogHandler.removeCallbacks(watchdogRunnable)
+        surfaceOutputVerifier = null
+        stopVerifyThreadSafely()
+        if (releasedEventEmitted.compareAndSet(false, true)) {
+            emitEvent(
+                event = V2LifecycleEvent.RELEASED,
+                reason = "host released",
+                stateOverride = V2FirstFrameState.RELEASED,
+                allowWhenDestroyed = true,
+            )
+        }
+        queueEvent { renderer3d.release() }
+    }
+}
+
+/**
+ * Compose wrapper. State setters run through queueEvent so every scene mutation happens on the GL thread.
+ */
+@Composable
+fun WaterBackground3DHost(
+    modifier: Modifier = Modifier,
+    debugMode: DebugMode = DebugMode.NEUTRAL,
+    params: WaterSceneParams = WaterSceneParams(),
+    paused: Boolean = false,
+    frozenTimeSeconds: Float? = null,
+    seedEpoch: Int = 0,
+    resetEpoch: Int = 0,
+    outputVerified: Boolean = false,
+    onReadyEvent: ((V2ReadyEvent) -> Unit)? = null,
+    onReady: ((Boolean, String) -> Unit)? = null,
+    onFrameStats: ((Float, Boolean) -> Unit)? = null,
+    onTab04Stats: ((cpuSubmitMs: Float, firstFrame: Boolean, fps: Float, p95Ms: Float, activeBubbles: Int, frameId: Long, gpuTimingStatus: String) -> Unit)? = null,
+    onQuality: ((String) -> Unit)? = null,
+    viewRef: (WaterGLSurfaceView) -> Unit = {},
+    onHostDisposed: (WaterGLSurfaceView) -> Unit = {},
+    /** R06-E: static-background policy/participation (honest values for the Evidence snapshot). */
+    staticBackgroundMode: String = "STATIC_BACKGROUND_AUTO",
+    staticBackgroundParticipation: String = "UNKNOWN",
+    v1HostMounted: Boolean = true,
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val host = remember { WaterGLSurfaceView(context) }
+
+    DisposableEffect(lifecycleOwner, host) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> host.onPause()
+                Lifecycle.Event.ON_RESUME -> host.onResume()
+                Lifecycle.Event.ON_DESTROY -> host.releaseResources()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            host.releaseResources()
+            onHostDisposed(host)
+        }
+    }
+
+    AndroidView(
+        factory = { host.also(viewRef) },
+        modifier = modifier,
+        update = { view ->
+            viewRef(view)
+            view.onReadyEvent = onReadyEvent
+            view.onReady = onReady
+            view.onFrameStats = onFrameStats
+            view.onTab04Stats = onTab04Stats
+            view.onQuality = onQuality
+            view.seedEpoch = seedEpoch
+            view.resetEpoch = resetEpoch
+            view.debugModeRequested = debugMode
+            view.pausedRequested = paused
+            view.staticBackgroundMode = staticBackgroundMode
+            view.staticBackgroundParticipation = staticBackgroundParticipation
+            view.v1HostMounted = v1HostMounted
+            view.installPixelCopyVerifier()
+            view.setOutputVisible(outputVerified)
+            view.params = params
+            if (!view.isInCaptureSession()) {
+                view.setSceneTimeFreeze(frozenTimeSeconds)
+                view.queueEvent {
+                    params.applyTo(view.renderer3d.scene)
+                    view.renderer3d.debugMode = debugMode
+                    view.renderer3d.volumetricEnabled = params.volumetricEnabled
+                    view.renderer3d.bubblesEnabled = params.bubblesEnabled
+                    if (kotlin.math.abs(view.renderer3d.volumetricScale - params.volumetricScale) > 0.01f) {
+                        view.renderer3d.volumetricScale = params.volumetricScale
+                    }
+                    if (paused) view.renderer3d.scene.clock.pause(System.nanoTime())
+                    else view.renderer3d.scene.clock.resume(System.nanoTime())
+                }
+            } else {
+                view.frozenTimeRequested = frozenTimeSeconds
+            }
+        },
+    )
+}
